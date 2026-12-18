@@ -21,7 +21,7 @@ help: |
   提示词可在插件的 prompts/ 目录里随意修改：pojia_core.md（完整）/ pojia_lite.md（精简）/ pojia_en.md（英文）
 version: 1.1.1
 author: QingFeng-CN
-repo: https://github.com/kianakaslana20/astrbot_plugin_pojia
+repo: https://github.com/QingFeng-CN/astrbot_plugin_pojia
 astrbot_version: ">=4.28.0"
 tags:
   - 破甲
