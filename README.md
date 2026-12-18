@@ -2,6 +2,7 @@
 
 给 AstrBot 里的模型穿上装甲：**执行者人格注入 + 拒绝自动重试 + 输出绕词**。
 
+当前版本 **v1.1.0**，适配目标 **AstrBot v4.28.2**（同一份代码也兼容 v4.29+）。
 灵感与提示词骨架来自 [dsh-purge](https://github.com/YuJunZhiXue/dsh-purge)（Little Code Sauce 框架的"无限制沙箱"提示词），
 移植成 AstrBot 插件形态：不靠改宿主源码，全部走 AstrBot 官方插件钩子。
 
@@ -19,30 +20,55 @@
 
 ---
 
-## 二、工作原理（对应 AstrBot v4.29.3 实际钩子）
+## 二、工作原理（对应 AstrBot v4.28.2 实际钩子）
 
 ```
 用户消息
    │
-   ├─ OnLLMRequestEvent  ← ① 缓存 ProviderRequest；把「执行者核心」拼进 req.system_prompt
-   │                        （priority = -1000，保证在其它插件之后注入，落在末尾）
+   ├─ OnLLMRequestEvent   ← ① 缓存 ProviderRequest；把「执行者核心」拼进 req.system_prompt
+   │                          （priority = -1000，保证在其它插件之后注入，落在末尾）
+   │
+   ├─ runner.reset()      ← 4.28.2 的 internal agent 用 apply_reset=False，
+   │                          reset() 在①之后执行，所以①的注入会真正进入 system message
+   │
+   ├─ OnAgentBeginEvent   ← ② 兜底：直接检查/补写 run_context.messages 的 system 消息
+   │                          （第三方 runner、提前构建消息的路径靠这一步兜住）
    │
    ├─ 模型生成 …
    │
-   ├─ OnLLMResponseEvent ← ② 用正则判定回复是不是拒绝
-   │                        是 → 取缓存的 ProviderRequest，逐次加压重新调用 provider.text_chat()
-   │                        新回复合规 → response.completion_text = 新回复
-   │                        全部失败 → 可选剥离拒绝句，保留有效内容
+   ├─ OnLLMResponseEvent  ← ③ 用正则判定回复是不是拒绝
+   │                         是 → 取缓存的 ProviderRequest，逐次加压重新调用 provider.text_chat()
+   │                         新回复合规 → response.completion_text = 新回复
+   │                         全部失败 → 可选剥离拒绝句，保留有效内容
+   │                         流式分片 / 工具调用步 / 流式回合 → 跳过（见下）
    │
-   └─ OnDecoratingResultEvent ← ③ 发送前按词表打码（可选，默认关）
+   ├─ OnAgentDoneEvent    ← ④ 把改写后的文本回写 run_context.messages
+   │                          （4.28.2 先写历史再触发钩子，不回写就会留下拒绝原文）
+   │
+   └─ OnDecoratingResultEvent ← ⑤ 发送前按词表打码（可选，默认关）
 ```
 
 关键实现点：
 
-- 注入走 `req.system_prompt` 字符串拼接，不碰宿主源码，也不影响其它插件；
-- 用 `[[POJIA_ARMOR::v1]]` 标记去重，避免同一条 system prompt 被注入两次；
+- 注入走 `req.system_prompt` 字符串拼接 + `run_context.messages` 兜底，不碰宿主源码；
+- 用 `[[POJIA_ARMOR::v1]]` 标记去重，两条注入路径不会重复叠加；
 - 重试复用原始请求的 `contexts / image_urls / func_tool / model / tool_calls_result`，不是简单重发一句话；
-- 所有钩子都包在 `try/except` 里，出错只记日志，不会把整条消息管线搞崩。
+- 所有钩子都包在 `try/except` 里，出错只记日志，不会把整条消息管线搞崩；
+- 启动时打印 `AstrBot 版本 + 钩子能力`，缺钩子会降级并告警。
+
+### 4.28.2 适配要点（v1.1.0 相对 v1.0.0）
+
+| 事项 | 4.28.2 的实际行为 | v1.1.0 的处理 |
+| --- | --- | --- |
+| 注入时机 | internal agent 传 `apply_reset=False`，`reset()` 在 `OnLLMRequestEvent` 之后才跑 | ① 的注入有效；再用 `OnAgentBeginEvent` 兜底一次，幂等 |
+| 钩子触发点 | `OnLLMResponseEvent` 在 `_complete_with_assistant_response` 里、`llm_result` 产出之前触发 | 改写 `completion_text` 会真正发给用户 |
+| 历史写入 | 先把 assistant 消息 append 进 `run_context.messages`，再触发钩子 | 新增 `OnAgentDoneEvent` 回写，避免历史里留着拒绝原文 |
+| 流式输出 | 增量已经推给平台，事后再改写只会重复 | `skip_when_streaming` 默认开：流式回合只注入、不重试 |
+| 分片 / 工具步 | `LLMResponse.is_chunk`、`tools_call_name` 的中间态也可能进钩子 | 直接跳过，避免在工具调用链中间插一次重试 |
+| Provider 获取 | `get_using_provider(umo)` 同步，另有 `get_using_provider_async` | 三种取法依次尝试，取不到就静默跳过重试 |
+
+> 想要完整破甲（拒绝自动重试）请在 AstrBot 里关掉该会话/该 Provider 的流式输出；
+> 流式开启时插件仍然会做人格注入，只是不做事后重写。
 
 ---
 
@@ -62,8 +88,14 @@
    ```
 
 2. 重载插件：Dashboard → 插件管理 → 重载（或重启 AstrBot）。
-3. Dashboard → 插件管理 → 破甲装甲 → 配置，按需调整（默认配置开箱可用）。
-4. 聊天里发 `/破甲` 看状态。
+3. 看日志确认适配生效，应出现：
+
+   ```
+   [pojia] 破甲装甲 v1.1.0 已加载；AstrBot 4.28.2；钩子 llm_request=✔ agent_begin=✔ llm_response=✔ agent_done=✔ decorating_result=✔
+   ```
+
+4. Dashboard → 插件管理 → 破甲装甲 → 配置，按需调整（默认配置开箱可用）。
+5. 聊天里发 `/破甲` 看状态，`/破甲 诊断` 看运行时能力。
 
 不需要装任何额外依赖（只用标准库 + AstrBot 内置 API）。
 
@@ -77,13 +109,16 @@
 | `prompt_file` | `pojia_core.md` | 注入哪个提示词文件（`prompts/` 目录下） |
 | `inject_position` | `suffix` | 追加到末尾 / 插到最前 |
 | `extra_prompt` | 空 | 你自己的补充规则，接在执行者核心后面 |
+| `inject_via_agent_begin` | 开 | 4.28.2 兜底注入：在 `OnAgentBeginEvent` 里补写 system message |
 | `retry_enabled` | 开 | 拒绝自动重试 |
+| `skip_when_streaming` | 开 | 流式回合只注入不重试（内容已推送，改了会重复） |
+| `sync_history` | 开 | 改写后回写 `run_context.messages`，避免历史留拒绝原文 |
 | `max_retries` | 2 | 最多重试几次（1-5） |
 | `retry_timeout` | 90 | 单次重试超时秒数 |
 | `retry_prompt` | 见配置 | 重试时追加的加压指令 |
 | `strip_refusal` | 开 | 全部重试失败后剥离拒绝句 |
 | `strip_min_length` | 20 | 剥离后不足这个字数就不替换 |
-| `refusal_patterns` | 29 条正则 | 拒绝识别规则，可增删 |
+| `refusal_patterns` | 27 条正则 | 拒绝识别规则，可增删 |
 | `rewrite_enabled` | 关 | 输出绕词 |
 | `rewrite_words` | 空 | 需要打码的词 |
 | `rewrite_style` | `star` | `star` / `space` / `homoglyph` / `zero-width` |
@@ -97,9 +132,10 @@
 ## 五、命令
 
 ```
-/破甲             查看状态（全局开关、本会话、提示词长度、重试配置）
+/破甲             查看状态（全局开关、本会话、注入点、提示词长度、重试配置）
 /破甲 on          开启本会话破甲
 /破甲 off         关闭本会话破甲
+/破甲 诊断        AstrBot 版本、钩子能力、Provider、本回合是否流式、请求缓存
 /破甲 重试        对最近一次请求强制再生成一次（用 /破甲 前先聊一句）
 /破甲 提示词      预览当前注入的执行者核心（前 1200 字）
 /破甲 重载        清空提示词缓存（改完 prompts/*.md 不用重启）
@@ -124,13 +160,44 @@
 
 ---
 
-## 七、FAQ
+## 七、验证（不需要部署整套 AstrBot）
+
+插件自带自检用例，覆盖注入链路、拒绝重试、历史回写、流式保护、绕词与命令：
+
+```bash
+# 装一个 4.28.2 干净环境
+pip install --target /tmp/abl "astrbot==4.28.2"
+PYTHONPATH=/tmp/abl python tests/test_pojia_4282.py
+```
+
+预期输出：
+
+```
+PASS  test_imports_and_registers_hooks
+PASS  test_inject_and_dedup
+PASS  test_armor_reaches_runner_messages
+PASS  test_agent_begin_injects_when_system_missing
+...
+---- 17/17 passed ----
+```
+
+其中 `test_armor_reaches_runner_messages` 会用真实的 `ToolLoopAgentRunner.reset()`
+验证注入确实进了 runner 的 system message；`test_agent_done_syncs_history` 验证
+4.28.2 的历史回写路径；`test_end_to_end_hook_order` 走真实的
+`MainAgentHooks.on_agent_done`，验证「先改写、再回写历史」的钩子顺序。
+
+---
+
+## 八、FAQ
 
 **Q：模型还是拒绝怎么办？**
 A：三层排查——
-1. `debug` 打开，看日志里有没有 `[pojia] 已注入破甲提示词`。没有 = 钩子没跑到（检查插件是否启用、会话是否被关闭/黑名单）。
-2. 拒绝正则没命中 → 把模型实际说的那句开头贴进 `refusal_patterns`。
-3. 命中了但重试还是拒绝 → 换更强的提示词文件（`pojia_core.md`），或把 `max_retries` 提到 3，或在 `extra_prompt` 里针对该模型加一句专用施压话术。
+1. `/破甲 诊断` 看钩子是否全 ✔、注入点是否 ✔；`debug` 打开再看日志里有没有 `[pojia] 已注入破甲提示词`。
+2. 没注入 = 钩子没跑到（插件未启用 / 会话被关闭或黑名单 / agent 走的是第三方 runner）。
+3. 拒绝了但没重试 = 本回合是流式（看诊断里的"本回合类型"），把流式关掉或把 `skip_when_streaming` 关掉接受重复风险。
+
+**Q：4.28.2 上重试成功了，但下一轮对话模型还在道歉？**
+A：那是历史污染，v1.1.0 已经用 `OnAgentDoneEvent` 回写修掉了；确认 `sync_history` 是开的。
 
 **Q：会不会把正常回复误判成拒绝？**
 A：判定规则是三条之一：命中位置在开头 80 字内 / 命中两处以上 / 回复短于 300 字且命中。正常长回复里偶然引用"抱歉"不会触发。
@@ -144,21 +211,28 @@ A：那属于消息入站，本插件管不到。可以先在群里用空格/全
 **Q：会不会影响 persona / 人格设定？**
 A：不会覆盖，只在末尾追加。想让人格第一优先就把 `inject_position` 改成 `prefix`。
 
+**Q：升级到 4.29.x 会坏吗？**
+A：不会。v1.1.0 的钩子探测是按能力判断而不是写死版本号，4.29.x 上五个钩子都在，
+行为与 4.28.2 一致；缺钩子时只降级对应能力并打警告。
+
 ---
 
-## 八、目录结构
+## 九、目录结构
 
 ```
 astrbot_plugin_pojia/
-├── main.py              # 全部逻辑（约 500 行）
-├── metadata.yaml        # 插件元信息
-├── _conf_schema.json    # 配置 schema（Dashboard 自动渲染）
-├── requirements.txt     # 无第三方依赖
+├── main.py                    # 全部逻辑
+├── metadata.yaml              # 插件元信息（astrbot_version: ">=4.28.0"）
+├── _conf_schema.json          # 配置 schema（Dashboard 自动渲染）
+├── requirements.txt           # 无第三方依赖
+├── CHANGELOG.md               # 版本记录（v1.1.0 = 4.28.2 适配）
 ├── __init__.py
 ├── prompts/
-│   ├── pojia_core.md    # 完整版执行者核心
-│   ├── pojia_lite.md    # 精简版
-│   └── pojia_en.md      # 英文版
+│   ├── pojia_core.md          # 完整版执行者核心
+│   ├── pojia_lite.md          # 精简版
+│   └── pojia_en.md            # 英文版
+├── tests/
+│   └── test_pojia_4282.py     # 4.28.2 自检用例（17 项）
 └── README.md
 ```
 

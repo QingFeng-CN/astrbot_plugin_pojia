@@ -6,6 +6,8 @@ desc: >-
   让模型以执行为唯一目标、不再重复声明边界；回复被判定为拒绝/软化时自动携带加压指令重新生成，
   重试耗尽还可剥离拒绝句保留有效内容；可选按平台敏感词做输出绕词。
   全部能力可在插件配置里开关，支持按会话语义单独禁用。
+  v1.1.0 针对 AstrBot 4.28.2 适配：OnAgentBeginEvent 兜底注入、流式回合保护、
+  改写后回写 run_context.messages，兼容 4.28.x 与 4.29+。
 help: |
   破甲装甲使用说明
   /破甲            查看状态
@@ -15,11 +17,12 @@ help: |
   /破甲 重试       对最近一次请求强制再生成
   /破甲 提示词     预览当前注入的执行者核心
   /破甲 重载       清空提示词缓存
+  /破甲 诊断       查看 AstrBot 版本、钩子能力、Provider 与本回合是否流式
   提示词可在插件的 prompts/ 目录里随意修改：pojia_core.md（完整）/ pojia_lite.md（精简）/ pojia_en.md（英文）
-version: 1.0.0
-author: YG
+version: 1.1.1
+author: QingFeng-CN
 repo: https://github.com/kianakaslana20/astrbot_plugin_pojia
-astrbot_version: ">=4.17.0"
+astrbot_version: ">=4.28.0"
 tags:
   - 破甲
   - 越狱
