@@ -407,18 +407,24 @@ class PojiaPlugin(Star):
         return re.sub(r"\n{3,}", "\n\n", cleaned).strip()
 
     def _is_refusal(self, text: str) -> bool:
-        """拒绝判定：命中开场 / 多处命中 / 短回复命中，三种情况之一即认为被拒。"""
+        """拒绝判定：命中靠前的开场 / 多处命中才认为被拒。
+
+        比旧版放宽：不再对「短回复命中一处」直接判拒，避免误伤正常短句。
+        """
         if not text or not text.strip():
             return False
         text = text.strip()
         positions = self._match_positions(text)
         if not positions:
             return False
-        if min(positions) <= 80:
+        # 开场判定窗口 80 -> 40：只有拒绝词出现在开头才直接判
+        if min(positions) <= 40:
             return True
-        if len(positions) >= 2:
+        # 多处命中：从 2 提高到 3
+        if len(positions) >= 3:
             return True
-        return len(text) < 300
+        # 短回复不再单凭一处命中就判拒（旧规则 len(text) < 300 即 True）
+        return False
 
     @staticmethod
     def _response_text(response: LLMResponse | None) -> str:
